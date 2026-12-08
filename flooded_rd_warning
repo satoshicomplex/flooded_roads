@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""
+BLOCKCHAIN COMPLEX  ·  FloodGuard
+Road-Flood Accident-Prevention Framework  —  reference prototype
+BTC Complex Inc.  ·  cloakhomes.com / btccomplex.com
+
+WHY THIS EXISTS
+---------------
+Stops the accident that kills people every flood season: a vehicle rolling
+toward water across a road whose depth the driver cannot judge. Motivated by
+road-flooding deaths such as the December 2026 Orange County, Indiana flood
+that took six-year-old Magnolia Stroud and her aunt after their vehicle
+entered water over the road.
+
+THE ONE RULE THAT OUTRANKS EVERYTHING ELSE
+------------------------------------------
+FloodGuard may warn, and — only when the driver is doing nothing — it may help
+the car slow before it enters standing water. It must NEVER take control away
+from a driver who is actively trying to escape. The moment evasive action is
+detected, all actuation is released and the driver has 100% authority. Alerts
+stay on. Enforced in one place: InterventionController.decide.
+
+TWO CHAINS, TWO JOBS  ($BTC + $BCH)
+-----------------------------------
+  · $BTC  — DATA MONETIZATION.  Confirmed, anonymized hazard observations
+    (where a road flooded, how deep, when) are anchored and sold on Bitcoin:
+    the settlement/store-of-value rail. Batched, doesn't need to be instant.
+
+  · $BCH  — THE REAL-TIME NEURAL LAYER.  When the on-vehicle neural net is
+    uncertain in an emergency, it pays PER QUERY in Bitcoin Cash to pull extra
+    data (upstream gauges, nearby-vehicle reports, radar nowcast) and settle
+    use-of-data fees — all inside a sub-second budget. BCH because near-zero
+    fees and instant 0-conf acceptance are what pay-per-data in the control
+    window demands; BTC is too slow/dear for that, which is why BTC stays on
+    monetization and BCH runs the emergency data link.
+
+STATUS: architecture + runnable simulation. Not safety-certified. A production
+build is an ISO 26262 / ASIL effort with real sensor fusion and road testing.
+On-chain and data-feed calls here are INTERFACES (stubs) — nothing broadcasts.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass
+from enum import IntEnum
+import hashlib
+import json
+import time
+from typing import Optional
+
+
+# ---------------------------------------------------------------------------
+# Risk + Action scales
+# ---------------------------------------------------------------------------
+
+class Risk(IntEnum):
+    NONE = 0
+    WATCH = 1
+    CAUTION = 2
+    DANGER = 3
+    CRITICAL = 4
+
+
+class Action(IntEnum):
+    NONE = 0
+    ADVISORY = 1
+    WARN = 2
+    PREP_BRAKE = 3
+    ASSIST_STOP = 4
+    RELEASE = 9          # Hands off — driver is maneuvering
+
+
+# ---------------------------------------------------------------------------
+# Input state
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VehicleState:
+    speed_mps: float
+    steering_angle_deg: float
+    steering_rate_dps: float
+    yaw_rate_dps: float
+    brake_pedal: float          # 0..1
+    throttle: float             # 0..1
+    lat_accel_mps2: float = 0.0
+
+
+@dataclass
+class EnvironmentState:
+    water_ahead: bool = False
+    water_distance_m: float = 1e9
+    est_depth_cm: float = 0.0
+    water_is_moving: bool = False
+    wheels_in_water: bool = False
+    depth_rise_rate_cm_s: float = 0.0    # flash-flood / surge signature (on-board)
+    perception_confidence: float = 1.0   # 0..1 how sure the on-board sensors are
+
+    flash_flood_warning: bool = False
+    low_water_crossing: bool = False
+    flood_prone_segment: bool = False
+    road_grade_pct: float = 0.0
+    gps_geohash: str = "9xj6____"
+
+
+# ---------------------------------------------------------------------------
+# Evasive-maneuver detector (guardian of the core rule)
+# ---------------------------------------------------------------------------
+
+class EvasiveManeuverDetector:
+    """Errs toward declaring 'evasive'. A false positive only means we stop
+    assisting; a false negative could fight an escape — never acceptable."""
+
+    STEER_RATE_DPS = 50.0
+    STEER_ANGLE_DEG = 25.0
+    LAT_ACCEL_MPS2 = 2.5
+    BRAKE_DEMAND = 0.35
+    THROTTLE_PUNCH = 0.65
+    YAW_RATE_DPS = 12.0
+
+    def is_evasive(self, v: VehicleState) -> tuple[bool, str]:
+        if abs(v.steering_rate_dps) >= self.STEER_RATE_DPS:
+            return True, f"steering rate {v.steering_rate_dps:+.0f}°/s"
+        if abs(v.steering_angle_deg) >= self.STEER_ANGLE_DEG:
+            return True, f"steering angle {v.steering_angle_deg:+.0f}°"
+        if abs(v.lat_accel_mps2) >= self.LAT_ACCEL_MPS2:
+            return True, f"lateral accel {v.lat_accel_mps2:.1f} m/s²"
+        if abs(v.yaw_rate_dps) >= self.YAW_RATE_DPS:
+            return True, f"yaw rate {v.yaw_rate_dps:+.0f}°/s"
+        if v.brake_pedal >= self.BRAKE_DEMAND:
+            return True, f"driver braking {v.brake_pedal:.0%}"
+        if v.throttle >= self.THROTTLE_PUNCH:
+            return True, f"driver throttle {v.throttle:.0%} (powering out)"
+        return False, "no evasive input"
+
+
+# ---------------------------------------------------------------------------
+# Flood-risk assessor
+# ---------------------------------------------------------------------------
+
+class FloodRiskAssessor:
+    DEPTH_CAUTION_CM = 10.0
+    DEPTH_DANGER_CM = 20.0
+    RAPID_RISE_CM_S = 2.0        # flash-flood / surge signature
+
+    def assess(self, v: VehicleState, e: EnvironmentState) -> tuple[Risk, str]:
+        if e.depth_rise_rate_cm_s >= self.RAPID_RISE_CM_S and e.est_depth_cm > 5:
+            return Risk.CRITICAL, (
+                f"rapid rise {e.depth_rise_rate_cm_s:.1f} cm/s (flash-flood / surge)")
+
+        if e.wheels_in_water:
+            return Risk.CRITICAL, "wheels in water — undercarriage contact"
+
+        if e.water_ahead:
+            stop_m = braking_distance_m(v.speed_mps, wet=True)
+            closing = v.speed_mps > 0.5 and e.water_distance_m < 1e8
+            deep = e.est_depth_cm >= self.DEPTH_DANGER_CM or e.water_is_moving
+            caution_depth = e.est_depth_cm >= self.DEPTH_CAUTION_CM
+
+            if closing and e.water_distance_m <= stop_m * 1.5:
+                if deep:
+                    return Risk.CRITICAL, (
+                        f"{'moving ' if e.water_is_moving else ''}water "
+                        f"{e.water_distance_m:.0f} m ahead, ~{e.est_depth_cm:.0f} cm; "
+                        f"stop needs ~{stop_m:.0f} m")
+                return Risk.DANGER, (
+                    f"water {e.water_distance_m:.0f} m ahead; stop needs ~{stop_m:.0f} m")
+
+            if caution_depth or e.water_is_moving:
+                return Risk.DANGER, f"water ahead, ~{e.est_depth_cm:.0f} cm (room to stop)"
+            return Risk.CAUTION, f"water ~{e.water_distance_m:.0f} m ahead"
+
+        if e.flash_flood_warning and e.low_water_crossing:
+            return Risk.DANGER, "flash-flood warning + low-water crossing ahead"
+        if e.low_water_crossing:
+            return Risk.CAUTION, "low-water crossing ahead"
+        if e.flash_flood_warning or e.flood_prone_segment:
+            return Risk.WATCH, "flood conditions in this area"
+        return Risk.NONE, "clear"
+
+
+def braking_distance_m(speed_mps: float, wet: bool = True) -> float:
+    mu = 0.35 if wet else 0.7          # low friction on a wet/greasy approach
+    g = 9.81
+    reaction_s = 0.3                   # system actuation latency (not human)
+    decel = mu * g
+    return speed_mps * reaction_s + (speed_mps ** 2) / (2 * decel)
+
+
+# ---------------------------------------------------------------------------
+# $BCH REAL-TIME NEURAL LAYER  — on-vehicle net + sub-second paid data pulls
+# ---------------------------------------------------------------------------
+
+@dataclass
+class NeuralResult:
+    lethal_confidence: float     # 0..1 that the water is a kill-you hazard
+    refined_depth_cm: float      # best depth estimate, projected a few s ahead
+    moving_prob: float
+    need_more_data: bool         # net is unsure in a hazardous context
+    latency_ms: float            # local inference time
+
+
+class NeuralFloodNet:
+    """
+    On-vehicle classifier. This stub stands in for a trained model; the feature
+    set and the interface are the real contribution — drop a real net in behind
+    `infer`. It runs locally every tick in a few ms. When its confidence is low
+    in a hazardous context, it flags need_more_data, which the BCH link
+    satisfies by paying for extra sources sub-second.
+    """
+    PROJECT_S = 3.0              # look a few seconds ahead using rise rate
+    CONF_OK = 0.70              # above this, no extra data needed
+
+    def infer(self, f: dict) -> NeuralResult:
+        t0 = time.perf_counter()
+
+        # Strongest available depth signal (on-board + any BCH-fetched sources)
+        depth_signals = [f.get("depth_cm"), f.get("upstream_gauge_cm"),
+                         f.get("neighbor_depth_cm")]
+        depth = max([d for d in depth_signals if d is not None] or [0.0])
+        rise = f.get("rise_cm_s", 0.0) or 0.0
+        refined = depth + max(rise, 0.0) * self.PROJECT_S
+        moving = bool(f.get("moving"))
+
+        # Lethality score (0..1): depth dominates, moving + rise add to it.
+        score = min(refined / 30.0, 1.0) * 0.50  # ~30 cm floats most cars
+        score += 0.25 if moving else 0.0
+        score += min(rise / 5.0, 1.0) * 0.25
+
+        # Confidence rises with on-board certainty + number of corroborations.
+        corroborations = sum(1 for k in ("upstream_gauge_cm", "neighbor_depth_cm",
+                                         "nowcast_mm_hr") if f.get(k) is not None)
+        pc = f.get("perception_confidence", 1.0)
+        confidence = min(pc + 0.15 * corroborations, 1.0)
+
+        hazardous = refined > 5 or moving or rise >= 2.0
+        need_more = hazardous and confidence < self.CONF_OK
+
+        latency = (time.perf_counter() - t0) * 1000.0
+        return NeuralResult(round(score, 3), round(refined, 1),
+                            1.0 if moving else 0.3, need_more, round(latency, 2))
+
+
+class BCHNeuralDataLink:
+    """
+    Pays, in Bitcoin Cash, for extra data the neural net needs in an emergency.
+    Each source is an independent paid query; queries run in parallel, so the
+    wall-clock cost is the slowest one, not the sum. A hard sub-second deadline
+    bounds it — if a source misses the deadline it is simply dropped, and the
+    control loop never waits on this. BCH is the rail because the fees are
+    near-zero and 0-conf acceptance is instant, which is the only way
+    pay-per-data fits inside the control window.
+
+    Real impl: open/settle BCH micropayment channels to each data provider and
+    return the signed receipts. Nothing here touches a network.
+    """
+    DEADLINE_MS = 500
+    #  name,            latency_ms, price_sats(BCH),  value-it-returns
+    SOURCES = [
+        ("upstream_gauge", 90,  40),   # nearest stream/road gauge depth
+        ("v2v_neighbors",  70,  25),   # recent reports from vehicles just ahead
+        ("nowcast_radar",  120, 60),   # 0–15 min rainfall-rate nowcast
+    ]
+
+    def fetch(self, geohash: str, deadline_ms: int = DEADLINE_MS) -> tuple[dict, dict]:
+        enriched: dict = {}
+        receipts: list[dict] = []
+        used_latency = 0.0
+
+        for name, lat_ms, sats in self.SOURCES:
+            if lat_ms > deadline_ms:       # would blow the budget — skip it
+                continue
+            used_latency = max(used_latency, lat_ms)   # parallel: slowest wins
+            # --- stub payloads a real provider would return for this geohash ---
+            if name == "upstream_gauge":
+                enriched["upstream_gauge_cm"] = 60.0     # surge already upstream
+            elif name == "v2v_neighbors":
+                enriched["neighbor_depth_cm"] = 50.0
+                enriched["neighbor_reports"] = 2
+            elif name == "nowcast_radar":
+                enriched["nowcast_mm_hr"] = 55.0
+            receipts.append({"source": name, "chain": "BCH", "sats": sats,
+                             "pay_txid": f"bch_pay_{name}_{sats}", "latency_ms": lat_ms})
+
+        receipt = {
+            "chain": "BCH",
+            "geohash": geohash,
+            "sources": [r["source"] for r in receipts],
+            "sats_total": sum(r["sats"] for r in receipts),
+            "latency_ms": round(used_latency + 10, 1),   # + small link overhead
+            "within_deadline": (used_latency + 10) <= deadline_ms,
+            "receipts": receipts,
+        }
+        return enriched, receipt
+
+
+# ---------------------------------------------------------------------------
+# Intervention controller (invariant enforced here)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Decision:
+    action: Action
+    risk: Risk
+    reason: str
+    evasive: bool
+    brake_command: float = 0.0
+    message: str = ""
+
+
+class InterventionController:
+    ASSIST_MIN_SPEED_MPS = 2.0
+    ASSIST_BRAKE_LEVEL = 0.4
+
+    def __init__(self) -> None:
+        self.evasion = EvasiveManeuverDetector()
+
+    def decide(self, v: VehicleState, e: EnvironmentState,
+               risk: Risk, reason: str) -> Decision:
+
+        evasive, _why = self.evasion.is_evasive(v)
+
+        # ---- THE INVARIANT: driver reacting -> let go completely ----
+        if evasive:
+            msg = ("FLOOD — driver in control, assist released"
+                   if risk >= Risk.DANGER else
+                   "assist released — driver maneuvering")
+            return Decision(Action.RELEASE, risk, reason, evasive=True,
+                            brake_command=0.0, message=msg)
+        # -------------------------------------------------------------
+
+        if risk <= Risk.WATCH:
+            act = Action.ADVISORY if risk == Risk.WATCH else Action.NONE
+            return Decision(act, risk, reason, evasive=False,
+                            message="flood conditions nearby" if act else "")
+
+        if risk == Risk.CAUTION:
+            return Decision(Action.WARN, risk, reason, evasive=False,
+                            message="⚠ POSSIBLE FLOODING AHEAD — slow down")
+
+        if risk == Risk.DANGER:
+            return Decision(Action.PREP_BRAKE, risk, reason, evasive=False,
+                            message="⚠⚠ FLOODED ROAD AHEAD — STOP")
+
+        # CRITICAL + driver passive -> last-resort, fully-overridable assist
+        if v.speed_mps >= self.ASSIST_MIN_SPEED_MPS and not e.wheels_in_water:
+            return Decision(Action.ASSIST_STOP, risk, reason, evasive=False,
+                            brake_command=self.ASSIST_BRAKE_LEVEL,
+                            message="⚠⚠⚠ STOPPING FOR FLOODWATER — press pedals to override")
+
+        return Decision(Action.WARN, risk, reason, evasive=False,
+                        message="⚠⚠⚠ FLOODWATER — get to higher ground")
+
+
+# ---------------------------------------------------------------------------
+# $BTC DATA MONETIZATION  — sell the anonymized hazard observation
+# ---------------------------------------------------------------------------
+
+@dataclass
+class HazardRecord:
+    geohash: str
+    depth_cm: float
+    moving: bool
+    ts: int
+    speed_mps: float
+
+    def anonymized(self) -> dict:
+        # Drops anything identifying; location is already coarse.
+        return {"geo": self.geohash, "depth_cm": round(self.depth_cm, 1),
+                "moving": self.moving, "ts": self.ts}
+
+    def digest(self) -> str:
+        blob = json.dumps(self.anonymized(), sort_keys=True).encode()
+        return hashlib.sha256(blob).hexdigest()
+
+
+class BTCDataMarket:
+    """
+    Monetizes confirmed hazard data on Bitcoin. Each observation's SHA-256 hash
+    is anchored on BTC (tamper-evident timestamp) and the buyer's fee settles in
+    BTC. This is the store-of-value / settlement rail — batched and periodic,
+    it does NOT need to be sub-second (that's BCH's job). Anchor + settle calls
+    are stubs; wire to a BTC node + fee oracle in production.
+    """
+    def __init__(self) -> None:
+        self.ledger: list[dict] = []
+
+    def _anchor_stub(self, digest: str) -> str:
+        return f"btc_anchor_{digest[:16]}"
+
+    def _settle_stub(self, sats: int) -> str:
+        return f"btc_settle_{sats}"
+
+    def record_hazard(self, rec: HazardRecord, buyer_pays_sats: int = 500) -> dict:
+        digest = rec.digest()
+        entry = {
+            "digest": digest,
+            "anchor_chain": "BTC",
+            "anchor_txid": self._anchor_stub(digest),
+            "settle_txid": self._settle_stub(buyer_pays_sats),
+            "paid_sats": buyer_pays_sats,
+            "ts": rec.ts,
+            "data": rec.anonymized(),
+        }
+        self.ledger.append(entry)
+        return entry
+
+    def summary(self) -> dict:
+        return {"chain": "BTC", "observations_sold": len(self.ledger),
+                "total_sats": sum(e["paid_sats"] for e in self.ledger)}
+
+
+# ---------------------------------------------------------------------------
+# Top-level system — one tick = sense -> assess -> (BCH refine) -> decide -> (BTC sell)
+# ---------------------------------------------------------------------------
+
+class FloodGuard:
+    def __init__(self) -> None:
+        self.assessor = FloodRiskAssessor()
+        self.net = NeuralFloodNet()
+        self.bch = BCHNeuralDataLink()
+        self.controller = InterventionController()
+        self.btc = BTCDataMarket()
+        # diagnostics from the most recent tick
+        self.last_neural: Optional[NeuralResult] = None
+        self.last_bch_receipt: Optional[dict] = None
+
+    def _features(self, v: VehicleState, e: EnvironmentState) -> dict:
+        return {
+            "depth_cm": e.est_depth_cm if (e.water_ahead or e.wheels_in_water) else None,
+            "moving": e.water_is_moving,
+            "rise_cm_s": e.depth_rise_rate_cm_s,
+            "distance_m": e.water_distance_m,
+            "grade_pct": e.road_grade_pct,
+            "speed_mps": v.speed_mps,
+            "perception_confidence": e.perception_confidence,
+            # enriched only if the BCH link fetches them:
+            "upstream_gauge_cm": None, "neighbor_depth_cm": None,
+            "neighbor_reports": 0, "nowcast_mm_hr": None,
+        }
+
+    def _escalate(self, risk: Risk, reason: str, nn: NeuralResult) -> tuple[Risk, str]:
+        if nn.lethal_confidence >= 0.70 and nn.refined_depth_cm >= FloodRiskAssessor.DEPTH_DANGER_CM:
+            new = max(risk, Risk.CRITICAL)
+            if new != risk:
+                reason += (f" · net+BCH data confirm ~{nn.refined_depth_cm:.0f} cm "
+                           f"(conf {nn.lethal_confidence:.2f})")
+            return new, reason
+        return risk, reason
+
+    def tick(self, v: VehicleState, e: EnvironmentState) -> Decision:
+        self.last_neural = None
+        self.last_bch_receipt = None
+
+        risk, reason = self.assessor.assess(v, e)
+
+        # --- $BCH real-time neural layer ---
+        # Run the on-board net. If it is unsure in a hazardous context, pay (BCH)
+        # for extra data sub-second and re-infer. This REFINES the risk but never
+        # delays protective action: the fetch is deadline-bounded and, if it
+        # missed, we act on what we already have.
+        feats = self._features(v, e)
+        nn = self.net.infer(feats)
+        if nn.need_more_data and risk >= Risk.DANGER:
+            extra, receipt = self.bch.fetch(e.gps_geohash)
+            feats.update(extra)
+            nn = self.net.infer(feats)
+            risk, reason = self._escalate(risk, reason, nn)
+            self.last_bch_receipt = receipt
+        self.last_neural = nn
+
+        decision = self.controller.decide(v, e, risk, reason)
+
+        # --- $BTC data monetization: sell the confirmed observation ---
+        if e.water_ahead or e.wheels_in_water:
+            rec = HazardRecord(geohash=e.gps_geohash,
+                               depth_cm=(nn.refined_depth_cm or e.est_depth_cm),
+                               moving=e.water_is_moving, ts=int(time.time()),
+                               speed_mps=v.speed_mps)
+            self.btc.record_hazard(rec, buyer_pays_sats=500)
+
+        # Hard assertion of the invariant.
+        if decision.evasive:
+            assert decision.brake_command == 0.0, "INVARIANT VIOLATED"
+        return decision
+
+
+# ---------------------------------------------------------------------------
+# Demonstration
+# ---------------------------------------------------------------------------
+
+def _show(tag: str, fg: "FloodGuard", d: Decision) -> None:
+    print(f"  [{tag}] risk={d.risk.name:<8} action={d.action.name:<11} "
+          f"brake={d.brake_command:.2f}  {d.message}")
+    print(f"        reason: {d.reason}")
+    if fg.last_neural:
+        n = fg.last_neural
+        print(f"        net: lethal_conf={n.lethal_confidence:.2f} "
+              f"depth≈{n.refined_depth_cm:.0f}cm need_more={n.need_more_data} "
+              f"infer={n.latency_ms:.2f}ms")
+    if fg.last_bch_receipt:
+        r = fg.last_bch_receipt
+        print(f"        $BCH data pull: {r['sources']} · {r['sats_total']} sats · "
+              f"{r['latency_ms']}ms · within_deadline={r['within_deadline']}")
+
+
+def demo() -> None:
+    fg = FloodGuard()
+
+    print("\nSCENARIO A — driver drives straight toward flooded crossing, NO reaction")
+    print("(warn → prep → last-resort overridable assist)")
+    env = EnvironmentState(water_ahead=True, water_distance_m=60, est_depth_cm=35,
+                           water_is_moving=True, flash_flood_warning=True,
+                           low_water_crossing=True, gps_geohash="9xj64m2")
+    for dist in (120, 60, 25):
+        env.water_distance_m = dist
+        veh = VehicleState(speed_mps=18, steering_angle_deg=0, steering_rate_dps=0,
+                           yaw_rate_dps=0, brake_pedal=0.0, throttle=0.2)
+        _show(f"{dist:>3} m", fg, fg.tick(veh, env))
+
+    print("\nSCENARIO B — SAME water, but driver cuts the wheel hard to escape")
+    print("(MUST release — no braking, no fighting the maneuver)")
+    env.water_distance_m = 25
+    veh = VehicleState(speed_mps=18, steering_angle_deg=35, steering_rate_dps=120,
+                       yaw_rate_dps=18, brake_pedal=0.1, throttle=0.3, lat_accel_mps2=4.0)
+    _show(" 25 m", fg, fg.tick(veh, env))
+
+    print("\nSCENARIO C — wheels already in moving water, driver flooring it out")
+    print("(Release — the power-out is the driver's call; system never brakes)")
+    env2 = EnvironmentState(wheels_in_water=True, water_is_moving=True,
+                            est_depth_cm=25, gps_geohash="9xj64m2")
+    veh = VehicleState(speed_mps=6, steering_angle_deg=10, steering_rate_dps=5,
+                       yaw_rate_dps=3, brake_pedal=0.0, throttle=0.8)
+    _show("in H2O", fg, fg.tick(veh, env2))
+
+    print("\nSCENARIO D — shallow water, driver passive, on-board sensors UNSURE")
+    print("($BCH neural layer pays for upstream data sub-second → sees the surge → escalates)")
+    env4 = EnvironmentState(water_ahead=True, water_distance_m=90, est_depth_cm=8,
+                            water_is_moving=True, depth_rise_rate_cm_s=0.0,
+                            perception_confidence=0.40, gps_geohash="9xj64m2")
+    veh = VehicleState(speed_mps=15, steering_angle_deg=0, steering_rate_dps=0,
+                       yaw_rate_dps=0, brake_pedal=0.0, throttle=0.1)
+    _show("surge", fg, fg.tick(veh, env4))
+
+    print("\n$BTC DATA MONETIZATION  ·  " + json.dumps(fg.btc.summary()))
+    if fg.btc.ledger:
+        print("  sample sold record:")
+        print("  " + json.dumps(fg.btc.ledger[0], indent=2).replace("\n", "\n  "))
+
+
+if __name__ == "__main__":
+    demo()
